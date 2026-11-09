@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""kal - small CLI for a Nextcloud calendar over CalDAV.
+
+Credentials are read from ~/.config/kal/{user,password}, or $KAL_USER / $KAL_PASSWORD.
+Server URL from $KAL_URL or ~/.config/kal/url (set with `kal login USER --url URL`).
+Default calendar for writes from ~/.config/kal/calendar (set with `kal default`).
+"""
+import argparse
+import base64
+import datetime as dt
+import getpass
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+CONFIG_DIR = os.path.expanduser("~/.config/kal")
+USER_FILE = os.path.join(CONFIG_DIR, "user")
+PASSWORD_FILE = os.path.join(CONFIG_DIR, "password")
+URL_FILE = os.path.join(CONFIG_DIR, "url")
+CALENDAR_FILE = os.path.join(CONFIG_DIR, "calendar")
+DEFAULT_URL = ""
+
+DAV = "{DAV:}"
+CAL = "{urn:ietf:params:xml:ns:caldav}"
+NS = 'xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"'
+
+TZID = "Europe/Prague"
+ZONE = ZoneInfo(TZID)
+VTIMEZONE = [
+    "BEGIN:VTIMEZONE", f"TZID:{TZID}",
+    "BEGIN:DAYLIGHT", "TZOFFSETFROM:+0100", "TZOFFSETTO:+0200", "TZNAME:CEST",
+    "DTSTART:19700329T020000", "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU", "END:DAYLIGHT",
+    "BEGIN:STANDARD", "TZOFFSETFROM:+0200", "TZOFFSETTO:+0100", "TZNAME:CET",
+    "DTSTART:19701025T030000", "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU", "END:STANDARD",
+    "END:VTIMEZONE",
+]
+
+
+def die(msg, code=1):
+    print(f"kal: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def write_private(path, value):
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(value + "\n")
+    os.chmod(path, 0o600)
+
+
+def base_url():
+    url = os.environ.get("KAL_URL") or read_file(URL_FILE) or DEFAULT_URL
+    if not url:
+        die("no server URL. Run `kal login USER --url https://cloud.example.com`.", 2)
+    return url.rstrip("/") + "/"
+
+
+def credentials():
+    user = os.environ.get("KAL_USER") or read_file(USER_FILE)
+    password = os.environ.get("KAL_PASSWORD") or read_file(PASSWORD_FILE)
+    if not user or not password:
+        die("no credentials. Run `kal login USER`.", 2)
+    return user, password
+
+
+def request(method, url, body=None, headers=None):
+    """Returns (status, headers, raw bytes)."""
+    user, password = credentials()
+    auth = base64.b64encode(f"{user}:{password}".encode()).decode()
+    headers = {"User-Agent": "kal-cli/1.0", "Authorization": f"Basic {auth}", **(headers or {})}
+    data = body.encode() if isinstance(body, str) else body
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode(errors="replace")
+        msg = re.search(r"<s:message>(.*?)</s:message>", raw, re.S)
+        if e.code == 401:
+            die(f"{method} {url} -> HTTP 401: wrong user or password. Run `kal login USER`.", 2)
+        if e.code == 412:
+            die(f"{method} {url} -> HTTP 412: event changed on the server, retry.")
+        die(f"{method} {url} -> HTTP {e.code}: {msg.group(1) if msg else raw[:300]}")
+    except urllib.error.URLError as e:
+        die(f"{method} {url} -> {e.reason}")
+
+
+def dav(method, url, xml, depth="0"):
+    """Run a WebDAV query; returns [(href, {tag: element})] for the props found."""
+    _, _, raw = request(method, url, xml, {"Depth": depth, "Content-Type": "application/xml; charset=utf-8"})
+    found = []
+    for resp in ET.fromstring(raw).findall(f"{DAV}response"):
+        props = {}
+        for ps in resp.findall(f"{DAV}propstat"):
+            if " 200 " in (ps.findtext(f"{DAV}status") or ""):
+                props.update({p.tag: p for p in ps.find(f"{DAV}prop")})
+        found.append((urllib.parse.urljoin(url, resp.findtext(f"{DAV}href")), props))
+    return found
+
+
+def calendars():
+    """Every calendar collection of the user."""
+    xml = f'<D:propfind {NS}><D:prop><D:current-user-principal/></D:prop></D:propfind>'
+    principal = dav("PROPFIND", base_url(), xml)[0][1][f"{DAV}current-user-principal"].findtext(f"{DAV}href")
+    principal = urllib.parse.urljoin(base_url(), principal)
+    xml = f'<D:propfind {NS}><D:prop><C:calendar-home-set/></D:prop></D:propfind>'
+    home = dav("PROPFIND", principal, xml)[0][1][f"{CAL}calendar-home-set"].findtext(f"{DAV}href")
+    home = urllib.parse.urljoin(base_url(), home)
+    xml = (f'<D:propfind {NS}><D:prop><D:resourcetype/><D:displayname/><D:current-user-privilege-set/>'
+           '<C:supported-calendar-component-set/></D:prop></D:propfind>')
+    cals = []
+    for href, props in dav("PROPFIND", home, xml, "1"):
+        if props.get(f"{DAV}resourcetype") is None or props[f"{DAV}resourcetype"].find(f"{CAL}calendar") is None:
+            continue
+        comps = props.get(f"{CAL}supported-calendar-component-set")
+        privs = props.get(f"{DAV}current-user-privilege-set")
+        cals.append({
+            "id": href.rstrip("/").rsplit("/", 1)[-1],
+            "name": (props[f"{DAV}displayname"].text if f"{DAV}displayname" in props else None) or "",
+            "url": href,
+            "components": [c.get("name") for c in comps] if comps is not None else ["VEVENT"],
+            "writable": privs is not None and any(
+                p.find(f"{DAV}write") is not None or p.find(f"{DAV}all") is not None
+                or p.find(f"{DAV}write-content") is not None for p in privs),
+        })
+    return cals
+
+
+def event_calendars():
+    return [c for c in calendars() if "VEVENT" in c["components"]]
+
+
+def resolve_calendar(ref):
+    """Calendar from its id or a (case-insensitive, partial) display name."""
+    cals = event_calendars()
+    ref = ref.lower()
+    by_id = [c for c in cals if c["id"].lower() == ref]
+    exact = [c for c in cals if c["name"].lower() == ref]
+    partial = [c for c in cals if ref in c["id"].lower() or ref in c["name"].lower()]
+    hits = by_id or exact or partial
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die(f"no calendar matching {ref!r}. See `kal calendars`.")
+    die(f"{ref!r} is ambiguous: " + ", ".join(c["id"] for c in hits))
+
+
+def write_calendar(ref=None):
+    ref = ref or read_file(CALENDAR_FILE)
+    if ref:
+        cal = resolve_calendar(ref)
+        if not cal["writable"]:
+            die(f"calendar {cal['id']} is read-only.")
+        return cal
+    writable = [c for c in event_calendars() if c["writable"]]
+    if len(writable) == 1:
+        return writable[0]
+    for c in writable:
+        if c["id"] == "personal":
+            return c
+    die("no default calendar; pick one with -c or `kal default`: " + ", ".join(c["id"] for c in writable))
+
+
+# ---- iCalendar --------------------------------------------------------------
+
+def escape(s):
+    return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+def unescape(s):
+    return re.sub(r"\\(.)", lambda m: "\n" if m.group(1) in "nN" else m.group(1), s)
+
+
+def unfold(text):
+    return re.sub(r"\r?\n[ \t]", "", text).splitlines()
+
+
+def fold(line):
+    """Split at 75 octets without cutting a UTF-8 sequence."""
+    out, cur, size, limit = [], "", 0, 75
+    for ch in line:
+        n = len(ch.encode())
+        if size + n > limit:
+            out.append(cur)
+            cur, size, limit = " ", 1, 75
+        cur += ch
+        size += n
+    out.append(cur)
+    return "\r\n".join(out)
+
+
+def serialize(lines):
+    return "".join(fold(l) + "\r\n" for l in lines)
+
+
+def parse_prop(line):
+    """'NAME;A=b:value' -> (NAME, {A: b}, value)."""
+    m = re.match(r'([^:;]+)((?:;[^=:;]+=(?:"[^"]*"|[^:;]*))*):(.*)$', line, re.S)
+    if not m:
+        return None
+    params = {}
+    for p in re.findall(r';([^=:;]+)=("[^"]*"|[^:;]*)', m.group(2)):
+        params[p[0].upper()] = p[1].strip('"')
+    return m.group(1).upper(), params, m.group(3)
+
+
+def parse_events(text):
+    """Top-level VEVENTs as {NAME: (params, value)}, ignoring VALARM content."""
+    events, cur, nested = [], None, 0
+    for line in unfold(text):
+        if line == "BEGIN:VEVENT":
+            cur, nested = {}, 0
+        elif line == "END:VEVENT":
+            events.append(cur)
+            cur = None
+        elif cur is not None:
+            if line.startswith("BEGIN:"):
+                nested += 1
+                if line == "BEGIN:VALARM":
+                    cur["_alarm"] = True
+            elif line.startswith("END:"):
+                nested -= 1
+            elif nested == 0:
+                prop = parse_prop(line)
+                if prop:
+                    cur[prop[0]] = (prop[1], prop[2])
+    return events
+
+
+def parse_ical_time(params, value):
+    """date for all-day values, otherwise an aware datetime in local time."""
+    if params.get("VALUE") == "DATE" or len(value) == 8:
+        return dt.datetime.strptime(value[:8], "%Y%m%d").date()
+    d = dt.datetime.strptime(value.rstrip("Z"), "%Y%m%dT%H%M%S")
+    if value.endswith("Z"):
+        return d.replace(tzinfo=dt.timezone.utc).astimezone(ZONE)
+    try:
+        zone = ZoneInfo(params["TZID"]) if "TZID" in params else ZONE
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZONE
+    return d.replace(tzinfo=zone).astimezone(ZONE)
+
+
+def parse_duration(s):
+    m = re.fullmatch(r"([+-]?)P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", s)
+    if not m:
+        return dt.timedelta(0)
+    w, d, h, mi, sec = (int(x or 0) for x in m.groups()[1:])
+    return dt.timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=sec)
+
+
+def event_times(ev):
+    """(start, end) of a parsed event; all-day end is exclusive as in the file."""
+    start = parse_ical_time(*ev["DTSTART"])
+    if "DTEND" in ev:
+        return start, parse_ical_time(*ev["DTEND"])
+    if "DURATION" in ev:
+        return start, start + parse_duration(ev["DURATION"][1])
+    return start, start + dt.timedelta(days=1) if is_date(start) else start
+
+
+def is_date(d):
+    return not isinstance(d, dt.datetime)
+
+
+def time_prop(name, d):
+    if is_date(d):
+        return f"{name};VALUE=DATE:{d:%Y%m%d}"
+    return f"{name};TZID={TZID}:{d.astimezone(ZONE):%Y%m%dT%H%M%S}"
+
+
+def utc_stamp(d=None):
+    return (d or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_when(s):
+    """Accept YYYY-MM-DD (all-day) or YYYY-MM-DD HH:MM."""
+    try:
+        return dt.date.fromisoformat(s)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
+        try:
+            return dt.datetime.strptime(s, fmt).replace(tzinfo=ZONE)
+        except ValueError:
+            pass
+    die(f"cannot parse date: {s!r} (use YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
+
+
+def end_from_args(args, start, default=None):
+    """End value for DTEND. --end for all-day is the last day, stored exclusive."""
+    if args.end:
+        end = parse_when(args.end)
+        if is_date(start) != is_date(end):
+            if is_date(end):
+                die("--start has a time, so --end needs one too")
+            die("--start is all-day, so --end must be a date")
+        end = end + dt.timedelta(days=1) if is_date(end) else end
+    elif args.minutes:
+        if is_date(start):
+            die("--minutes needs a --start with a time")
+        end = start + dt.timedelta(minutes=args.minutes)
+    elif default is not None:
+        end = default
+    else:
+        end = start + (dt.timedelta(days=1) if is_date(start) else dt.timedelta(hours=1))
+    if end <= start:
+        die("event ends before it starts")
+    return end
+
+
+def rrule(args, start):
+    if args.repeat in (None, "none"):
+        return None
+    if "=" in args.repeat:
+        return args.repeat.upper().removeprefix("RRULE:")
+    rule = f"FREQ={args.repeat.upper()}"
+    if args.count:
+        rule += f";COUNT={args.count}"
+    if args.until:
+        until = dt.date.fromisoformat(args.until)
+        if is_date(start):
+            rule += f";UNTIL={until:%Y%m%d}"
+        else:
+            end_of_day = dt.datetime.combine(until, dt.time(23, 59, 59), ZONE)
+            rule += f";UNTIL={utc_stamp(end_of_day)}"
+    return rule
+
+
+def alarm_lines(minutes):
+    return ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", f"TRIGGER:-PT{minutes}M", "END:VALARM"]
+
+
+# ---- server queries ---------------------------------------------------------
+
+def query_events(cal, inner_filter, data_prop):
+    xml = (f'<C:calendar-query {NS}><D:prop><D:getetag/>{data_prop}</D:prop>'
+           f'<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">{inner_filter}'
+           '</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>')
+    found = []
+    for href, props in dav("REPORT", cal["url"], xml, "1"):
+        data = props.get(f"{CAL}calendar-data")
+        if data is not None and data.text:
+            etag = props[f"{DAV}getetag"].text if f"{DAV}getetag" in props else None
+            found.append({"href": href, "etag": etag, "data": data.text, "calendar": cal})
+    return found
+
+
+def find_event(ref):
+    """Event resource from a UID or its prefix, searched in all calendars."""
+    if not re.fullmatch(r"[\w@.\-]+", ref):
+        die(f"bad event id: {ref!r}")
+    needle = f'<C:prop-filter name="UID"><C:text-match>{ref}</C:text-match></C:prop-filter>'
+    hits = []
+    for cal in event_calendars():
+        hits += query_events(cal, needle, "<C:calendar-data/>")
+    uids = {parse_events(h["data"])[0]["UID"][1] for h in hits}
+    if ref in uids:
+        hits = [h for h in hits if parse_events(h["data"])[0]["UID"][1] == ref]
+    elif len(hits) > 1:
+        die(f"{ref!r} is ambiguous: " + ", ".join(sorted(uids)))
+    if not hits:
+        die(f"no event with id {ref!r}. See `kal ls`.")
+    return hits[0]
+
+
+def fmt_span(start, end):
+    if is_date(start):
+        last = end - dt.timedelta(days=1)
+        return f"{start} (all day)" if last <= start else f"{start} .. {last} (all day)"
+    if end.date() == start.date():
+        return f"{start:%Y-%m-%d %H:%M}-{end:%H:%M}"
+    return f"{start:%Y-%m-%d %H:%M} .. {end:%Y-%m-%d %H:%M}"
+
+
+def event_dict(ev, cal):
+    start, end = event_times(ev)
+    return {
+        "uid": ev["UID"][1],
+        "summary": unescape(ev.get("SUMMARY", ({}, ""))[1]),
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "all_day": is_date(start),
+        "location": unescape(ev.get("LOCATION", ({}, ""))[1]),
+        "description": unescape(ev.get("DESCRIPTION", ({}, ""))[1]),
+        "repeats": "RRULE" in ev or "RECURRENCE-ID" in ev,
+        "calendar": cal["id"],
+    }
+
+
+def out(args, data, text):
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(text)
+
+
+# ---- commands ---------------------------------------------------------------
+
+def cmd_login(args):
+    password = sys.stdin.read().strip() if not sys.stdin.isatty() else getpass.getpass("Nextcloud password: ").strip()
+    if not password:
+        die("empty password")
+    if args.url:
+        url = args.url.rstrip("/")
+        if not url.endswith("/remote.php/dav"):
+            url += "/remote.php/dav"
+        write_private(URL_FILE, url)
+    write_private(USER_FILE, args.user)
+    write_private(PASSWORD_FILE, password)
+    cals = calendars()
+    print(f"credentials saved to {CONFIG_DIR}; server accepted them ({len(cals)} calendars).")
+
+
+def cmd_info(args):
+    user = os.environ.get("KAL_USER") or read_file(USER_FILE)
+    url = os.environ.get("KAL_URL") or read_file(URL_FILE) or DEFAULT_URL or "(no URL set)"
+    have = bool(user and (os.environ.get("KAL_PASSWORD") or read_file(PASSWORD_FILE)))
+    out(args, {"url": url, "user": user, "credentials": have, "calendar": read_file(CALENDAR_FILE)},
+        f"{url} (user {user or '?'}, credentials {'set' if have else 'NOT set'}, "
+        f"default calendar {read_file(CALENDAR_FILE) or 'auto'})")
+
+
+def cmd_calendars(args):
+    cals = event_calendars()
+    out(args, cals, "\n".join(
+        f"{c['id']}: {c['name']}{'' if c['writable'] else ' (read-only)'}" for c in cals) or "(no calendars)")
+
+
+def cmd_default(args):
+    cal = write_calendar(args.calendar)
+    write_private(CALENDAR_FILE, cal["id"])
+    print(f"default calendar: {cal['id']} ({cal['name']})")
+
+
+def cmd_ls(args):
+    start = parse_when(args.since) if args.since else dt.date.today()
+    until = parse_when(args.until) if args.until else None
+    if until is None:
+        until = start + dt.timedelta(days=args.days)
+    elif is_date(until):
+        until += dt.timedelta(days=1)
+
+    def instant(d):
+        return dt.datetime.combine(d, dt.time(0), ZONE) if is_date(d) else d
+
+    lo, hi = utc_stamp(instant(start)), utc_stamp(instant(until))
+    time_filter = f'<C:time-range start="{lo}" end="{hi}"/>'
+    data_prop = f'<C:calendar-data><C:expand start="{lo}" end="{hi}"/></C:calendar-data>'
+    rows = []
+    for cal in ([resolve_calendar(args.calendar)] if args.calendar else event_calendars()):
+        for hit in query_events(cal, time_filter, data_prop):
+            rows += [event_dict(ev, cal) for ev in parse_events(hit["data"]) if "DTSTART" in ev]
+    if args.search:
+        s = args.search.lower()
+        rows = [r for r in rows if s in " ".join((r["summary"], r["location"], r["description"])).lower()]
+    # All-day and timed starts sort together by their ISO text, date first.
+    rows.sort(key=lambda r: r["start"])
+
+    def line(r):
+        s, e = (dt.date.fromisoformat(r["start"]), dt.date.fromisoformat(r["end"])) if r["all_day"] else (
+            dt.datetime.fromisoformat(r["start"]), dt.datetime.fromisoformat(r["end"]))
+        bits = [fmt_span(s, e), r["summary"] or "(no title)"]
+        if r["location"]:
+            bits.append(f"@ {r['location']}")
+        if r["repeats"]:
+            bits.append("(repeats)")
+        bits.append(f"[{r['calendar']}] {r['uid'][:8]}")
+        return " ".join(bits)
+
+    out(args, rows, "\n".join(line(r) for r in rows) or "(no events)")
+
+
+def cmd_show(args):
+    hit = find_event(args.id)
+    ev = parse_events(hit["data"])[0]
+    d = event_dict(ev, hit["calendar"])
+    if args.json:
+        print(json.dumps(d, indent=2, ensure_ascii=False))
+        return
+    start, end = event_times(ev)
+    print(fmt_span(start, end), d["summary"])
+    print(f"id: {d['uid']}   calendar: {d['calendar']}")
+    if "RRULE" in ev:
+        print(f"repeats: {ev['RRULE'][1]}")
+    if d["location"]:
+        print(f"location: {d['location']}")
+    if ev.get("_alarm"):
+        print("has reminder")
+    if d["description"]:
+        print("\n" + d["description"])
+
+
+def cmd_add(args):
+    cal = write_calendar(args.calendar)
+    start = parse_when(args.start)
+    end = end_from_args(args, start)
+    uid = str(uuid.uuid4())
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//kal-cli//EN", "CALSCALE:GREGORIAN"]
+    if not is_date(start):
+        lines += VTIMEZONE
+    lines += ["BEGIN:VEVENT", f"UID:{uid}", f"DTSTAMP:{utc_stamp()}", f"CREATED:{utc_stamp()}",
+              f"LAST-MODIFIED:{utc_stamp()}", f"SUMMARY:{escape(args.title)}",
+              time_prop("DTSTART", start), time_prop("DTEND", end)]
+    if args.location:
+        lines.append(f"LOCATION:{escape(args.location)}")
+    if args.desc:
+        lines.append(f"DESCRIPTION:{escape(args.desc)}")
+    rule = rrule(args, start)
+    if rule:
+        lines.append(f"RRULE:{rule}")
+    if args.alarm is not None:
+        lines += alarm_lines(args.alarm)
+    lines += ["END:VEVENT", "END:VCALENDAR"]
+    request("PUT", cal["url"].rstrip("/") + f"/{uid}.ics", serialize(lines),
+            {"Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*"})
+    out(args, {"uid": uid, "calendar": cal["id"]},
+        f"created {uid[:8]} in {cal['id']}: {fmt_span(start, end)} {args.title}")
+
+
+def cmd_update(args):
+    hit = find_event(args.id)
+    lines = unfold(hit["data"])
+    begin = next((i for i, l in enumerate(lines) if l == "BEGIN:VEVENT"
+                  and not any(x.startswith("RECURRENCE-ID") for x in lines[i:lines.index("END:VEVENT", i)])), None)
+    if begin is None:
+        die("event has no master component")
+    finish = lines.index("END:VEVENT", begin)
+    ev = next(e for e in parse_events(hit["data"]) if "RECURRENCE-ID" not in e)
+
+    # Top-level properties and nested blocks (alarms) are kept apart so edits can't touch the latter.
+    props, nested, depth = [], [], 0
+    for line in lines[begin + 1:finish]:
+        if line.startswith("BEGIN:"):
+            depth += 1
+        (nested if depth else props).append(line)
+        if line.startswith("END:"):
+            depth -= 1
+
+    def drop(*names):
+        props[:] = [l for l in props if re.split(r"[;:]", l, maxsplit=1)[0].upper() not in names]
+
+    def put(name, value):
+        drop(name)
+        if value:
+            props.append(f"{name}:{escape(value)}")
+
+    if args.title is not None:
+        put("SUMMARY", args.title)
+    if args.location is not None:
+        put("LOCATION", args.location)
+    if args.desc is not None:
+        put("DESCRIPTION", args.desc)
+
+    old_start, old_end = event_times(ev)
+    start = parse_when(args.start) if args.start else old_start
+    if args.start or args.end or args.minutes:
+        same_kind = is_date(start) == is_date(old_start)
+        keep = start + (old_end - old_start) if same_kind and args.start else (old_end if same_kind else None)
+        end = end_from_args(args, start, keep)
+        drop("DTSTART", "DTEND", "DURATION")
+        props += [time_prop("DTSTART", start), time_prop("DTEND", end)]
+    else:
+        end = old_end
+
+    if args.repeat is not None:
+        drop("RRULE")
+        rule = rrule(args, start)
+        if rule:
+            props.append(f"RRULE:{rule}")
+    if args.alarm is not None:
+        nested = [] if args.alarm < 0 else alarm_lines(args.alarm)
+
+    drop("LAST-MODIFIED", "DTSTAMP", "SEQUENCE")
+    seq = int(ev.get("SEQUENCE", ({}, "0"))[1]) + 1
+    props += [f"LAST-MODIFIED:{utc_stamp()}", f"DTSTAMP:{utc_stamp()}", f"SEQUENCE:{seq}"]
+
+    lines[begin + 1:finish] = props + nested
+    if any(l.startswith(f"DTSTART;TZID={TZID}") for l in props) and f"TZID:{TZID}" not in lines:
+        at = next(i for i, l in enumerate(lines) if l == "BEGIN:VEVENT")
+        lines[at:at] = VTIMEZONE
+    headers = {"Content-Type": "text/calendar; charset=utf-8"}
+    if hit["etag"]:
+        headers["If-Match"] = hit["etag"]
+    request("PUT", hit["href"], serialize(lines), headers)
+    summary = args.title if args.title is not None else unescape(ev.get("SUMMARY", ({}, ""))[1])
+    out(args, {"uid": ev["UID"][1]}, f"updated {ev['UID'][1][:8]}: {fmt_span(start, end)} {summary}")
+
+
+def cmd_rm(args):
+    for ref in args.ids:
+        hit = find_event(ref)
+        ev = parse_events(hit["data"])[0]
+        request("DELETE", hit["href"], headers={"If-Match": hit["etag"]} if hit["etag"] else None)
+        print(f"deleted {ev['UID'][1][:8]}: {unescape(ev.get('SUMMARY', ({}, ''))[1])}")
+
+
+def add_event_options(p):
+    p.add_argument("--location")
+    p.add_argument("--desc")
+    p.add_argument("--end", help="YYYY-MM-DD [HH:MM]; for all-day events the last day")
+    p.add_argument("--minutes", type=int, help="length instead of --end")
+    p.add_argument("--repeat", help="daily|weekly|monthly|yearly, a raw RRULE, or none")
+    p.add_argument("--count", type=int, help="stop repeating after N occurrences")
+    p.add_argument("--until", help="stop repeating after this date, YYYY-MM-DD")
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="print raw JSON")
+    ap = argparse.ArgumentParser(prog="kal", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help):
+        p = sub.add_parser(name, help=help, parents=[common])
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("login", cmd_login, "store credentials (password from stdin or prompt)")
+    p.add_argument("user")
+    p.add_argument("--url", help="Nextcloud address, e.g. https://cloud.example.com")
+
+    add("info", cmd_info, "server URL and credential status")
+    add("calendars", cmd_calendars, "list calendars")
+
+    p = add("default", cmd_default, "set the calendar new events go to")
+    p.add_argument("calendar")
+
+    p = add("ls", cmd_ls, "list events, recurring ones expanded (next 14 days by default)")
+    p.add_argument("-c", "--calendar")
+    p.add_argument("--from", dest="since", help="YYYY-MM-DD [HH:MM], default today")
+    p.add_argument("--to", dest="until", help="YYYY-MM-DD [HH:MM], inclusive for a date")
+    p.add_argument("--days", type=int, default=14, help="window when --to is not given")
+    p.add_argument("-s", "--search", help="text in title, location or description")
+
+    p = add("show", cmd_show, "event details")
+    p.add_argument("id", help="UID or its prefix")
+
+    p = add("add", cmd_add, "create an event; --start without a time makes it all-day")
+    p.add_argument("title")
+    p.add_argument("--start", required=True, help="YYYY-MM-DD [HH:MM]")
+    p.add_argument("-c", "--calendar")
+    p.add_argument("--alarm", type=int, metavar="MIN", help="reminder N minutes before")
+    add_event_options(p)
+
+    p = add("update", cmd_update, "change an event (whole series if recurring)")
+    p.add_argument("id", help="UID or its prefix")
+    p.add_argument("--title")
+    p.add_argument("--start", help="YYYY-MM-DD [HH:MM]; keeps the length unless --end is given")
+    p.add_argument("--alarm", type=int, metavar="MIN", help="replace reminders; -1 removes them")
+    add_event_options(p)
+
+    p = add("rm", cmd_rm, "delete events (whole series if recurring)")
+    p.add_argument("ids", nargs="+", help="UID or its prefix")
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
