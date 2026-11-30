@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""zbx - small CLI for the ModulBit Zabbix at zabbix.modulbit.eu.
+
+Token is read from $ZABBIX_TOKEN or ~/.config/zabbix/token.
+Server URL from $ZABBIX_URL or ~/.config/zabbix/url (default below).
+"""
+import argparse
+import datetime as dt
+import getpass
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONFIG_DIR = os.path.expanduser("~/.config/zabbix")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "token")
+URL_FILE = os.path.join(CONFIG_DIR, "url")
+DEFAULT_URL = "https://zabbix.modulbit.eu"
+SEVERITY = ["not classified", "info", "warning", "average", "high", "disaster"]
+AVAILABLE = {"0": "unknown", "1": "up", "2": "DOWN"}
+
+
+def die(msg, code=1):
+    print(f"zbx: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def site_url():
+    return (os.environ.get("ZABBIX_URL") or read_file(URL_FILE) or DEFAULT_URL).rstrip("/")
+
+
+def token():
+    return os.environ.get("ZABBIX_TOKEN") or read_file(TOKEN_FILE)
+
+
+def api(method, params=None, auth=True):
+    headers = {"User-Agent": "zbx-cli/1.0", "Content-Type": "application/json-rpc"}
+    if auth:
+        tok = token()
+        if not tok:
+            die("no API token. Run `zbx login` (or set ZABBIX_TOKEN).", 2)
+        headers["Authorization"] = f"Bearer {tok}"
+    payload = {"jsonrpc": "2.0", "method": method, "params": params if params is not None else {}, "id": 1}
+    req = urllib.request.Request(site_url() + "/api_jsonrpc.php", data=json.dumps(payload).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        die(f"{method} -> HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
+    except urllib.error.URLError as e:
+        die(f"{method} -> {e.reason}")
+    if "error" in data:
+        err = data["error"]
+        die(f"{method} -> {err.get('message', '')} {err.get('data', '')}".rstrip())
+    return data["result"]
+
+
+def fmt_time(clock):
+    return dt.datetime.fromtimestamp(int(clock)).strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_age(clock):
+    s = int(time.time()) - int(clock)
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{s // n}{unit}"
+    return f"{s}s"
+
+
+def fmt_value(value, units):
+    """Human-readable last value, following Zabbix's unit conventions."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)[:80]
+    if units == "unixtime":
+        return fmt_time(v)
+    if units == "uptime":
+        return f"{int(v // 86400)}d {int(v % 86400 // 3600)}h"
+    if units in ("B", "Bps", "bps"):
+        step = 1000 if units == "bps" else 1024
+        for prefix in ("", "K", "M", "G", "T"):
+            if abs(v) < step or prefix == "T":
+                return f"{v:.2f} {prefix}{units}" if prefix else f"{v:g} {units}"
+            v /= step
+    text = f"{v:.4f}".rstrip("0").rstrip(".")
+    return f"{text} {units}".strip()
+
+
+def resolve_host(ref):
+    """Host object from a hostid, technical name, visible name, or unique substring."""
+    hosts = api("host.get", {"output": ["hostid", "host", "name"]})
+    for h in hosts:
+        if ref in (h["hostid"], h["host"], h["name"]):
+            return h
+    hits = [h for h in hosts if ref.lower() in h["host"].lower() or ref.lower() in h["name"].lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die(f"no host matching {ref!r}. See `zbx hosts`.")
+    die(f"{ref!r} is ambiguous: " + ", ".join(h["host"] for h in hits))
+
+
+def out(args, data, text):
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(text)
+
+
+def with_hosts(events):
+    """Attach the host names of each event's trigger as e['hosts']."""
+    ids = list({e["objectid"] for e in events})
+    triggers = api("trigger.get", {"triggerids": ids, "output": ["triggerid"], "selectHosts": ["host"]}) if ids else []
+    by_trigger = {t["triggerid"]: [h["host"] for h in t["hosts"]] for t in triggers}
+    for e in events:
+        e["hosts"] = by_trigger.get(e["objectid"], [])
+    return events
+
+
+def problem_line(p):
+    flags = []
+    if p.get("acknowledged") == "1":
+        flags.append("acked")
+    if p.get("suppressed") == "1":
+        flags.append("suppressed")
+    bits = [
+        p["eventid"],
+        f"[{SEVERITY[int(p['severity'])]}]",
+        ",".join(p.get("hosts") or ["?"]) + ":",
+        p["name"],
+    ]
+    if p.get("opdata"):
+        bits.append(f"({p['opdata']})")
+    bits.append(f"since {fmt_time(p['clock'])} ({fmt_age(p['clock'])})")
+    if flags:
+        bits.append("{" + ",".join(flags) + "}")
+    return " ".join(bits)
+
+
+# ---- commands ---------------------------------------------------------------
+
+def cmd_login(args):
+    tok = args.token or (sys.stdin.read().strip() if not sys.stdin.isatty() else getpass.getpass("Zabbix API token: ").strip())
+    if not tok:
+        die("empty token")
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    user = api("user.checkAuthentication", {"token": tok}, auth=False)
+    print(f"token saved to {TOKEN_FILE}; logged in as {user['username']}.")
+
+
+def cmd_info(args):
+    version = api("apiinfo.version", auth=False)
+    who = "no token"
+    if token():
+        user = api("user.checkAuthentication", {"token": token()}, auth=False)
+        role = api("role.get", {"roleids": user["roleid"], "output": ["name"]})
+        who = f"logged in as {user['username']}, role {role[0]['name'] if role else user['roleid']}"
+    out(args, {"version": version}, f"Zabbix {version} at {site_url()} ({who})")
+
+
+def cmd_hosts(args):
+    hosts = api("host.get", {
+        "output": ["hostid", "host", "name", "status", "maintenance_status"],
+        "selectInterfaces": ["ip", "dns", "available", "error"],
+        "selectHostGroups": ["name"],
+        "sortfield": "host",
+    })
+    problems = with_hosts(api("problem.get", {"output": ["eventid", "objectid", "severity"], "suppressed": False}))
+    lines = []
+    for h in hosts:
+        mine = [p for p in problems if h["host"] in p["hosts"]]
+        iface = (h.get("interfaces") or [{}])[0]
+        state = "disabled" if h["status"] == "1" else AVAILABLE.get(iface.get("available", "0"), "?")
+        bits = [f"{h['host']:<24}", f"{state:<8}", f"{iface.get('ip') or iface.get('dns') or '-':<15}"]
+        if mine:
+            worst = max(int(p["severity"]) for p in mine)
+            bits.append(f"{len(mine)} problem(s), worst: {SEVERITY[worst]}")
+        else:
+            bits.append("ok")
+        if h["maintenance_status"] == "1":
+            bits.append("[maintenance]")
+        if iface.get("error"):
+            bits.append(f"error: {iface['error']}")
+        lines.append("  ".join(bits).rstrip() + f"   ({h['name']})")
+    out(args, hosts, "\n".join(lines) or "(no hosts)")
+
+
+def cmd_problems(args):
+    params = {"output": "extend", "sortfield": ["eventid"], "sortorder": "DESC"}
+    if not args.all:
+        params["suppressed"] = False
+    if args.host:
+        params["hostids"] = [resolve_host(args.host)["hostid"]]
+    if args.min_severity:
+        params["severities"] = list(range(args.min_severity, 6))
+    problems = with_hosts(api("problem.get", params))
+    problems.sort(key=lambda p: (-int(p["severity"]), -int(p["clock"])))
+    out(args, problems, "\n".join(problem_line(p) for p in problems) or "(no problems)")
+
+
+def cmd_events(args):
+    params = {
+        "output": "extend", "source": 0, "object": 0, "value": 1,
+        "time_from": int(time.time()) - int(args.hours * 3600),
+        "sortfield": ["clock"], "sortorder": "DESC", "limit": args.limit,
+    }
+    if args.host:
+        params["hostids"] = [resolve_host(args.host)["hostid"]]
+    events = with_hosts(api("event.get", params))
+    resolved = {}
+    r_ids = [e["r_eventid"] for e in events if e.get("r_eventid", "0") != "0"]
+    if r_ids:
+        resolved = {r["eventid"]: r["clock"] for r in api("event.get", {"eventids": r_ids, "output": ["eventid", "clock"]})}
+    lines = []
+    for e in events:
+        end = resolved.get(e.get("r_eventid"))
+        status = f"resolved {fmt_time(end)} (lasted {(int(end) - int(e['clock'])) // 60}m)" if end else "STILL ACTIVE"
+        lines.append(f"{e['eventid']} {fmt_time(e['clock'])} [{SEVERITY[int(e['severity'])]}] {','.join(e['hosts']) or '?'}: {e['name']} -> {status}")
+    out(args, events, "\n".join(lines) or f"(no problem events in the last {args.hours:g}h)")
+
+
+def cmd_show(args):
+    events = api("event.get", {
+        "eventids": [args.eventid], "output": "extend",
+        "selectAcknowledges": ["clock", "message", "action", "username", "new_severity"],
+        "selectTags": "extend",
+    })
+    if not events:
+        die(f"no event {args.eventid}")
+    e = with_hosts(events)[0]
+    if args.json:
+        print(json.dumps(e, indent=2, ensure_ascii=False))
+        return
+    print(problem_line(e))
+    trigger = api("trigger.get", {"triggerids": [e["objectid"]], "output": ["description", "comments", "expression"], "expandExpression": True, "expandComment": True})
+    if trigger:
+        print(f"trigger: {trigger[0]['expression']}")
+        if trigger[0].get("comments"):
+            print(trigger[0]["comments"])
+    if e.get("tags"):
+        print("tags: " + ", ".join(f"{t['tag']}={t['value']}" if t["value"] else t["tag"] for t in e["tags"]))
+    for a in e.get("acknowledges") or []:
+        print(f"-- {fmt_time(a['clock'])} {a.get('username', '?')} (action {a['action']}): {a.get('message', '')}")
+
+
+def find_items(host, search, limit=None):
+    params = {
+        "hostids": [host["hostid"]],
+        "output": ["itemid", "name", "key_", "lastvalue", "lastclock", "units", "value_type", "state", "status", "error"],
+        "sortfield": "name",
+    }
+    if limit:
+        params["limit"] = limit
+    items = api("item.get", params)
+    if search:
+        s = search.lower()
+        items = [i for i in items if s in i["name"].lower() or s in i["key_"].lower()]
+    return items
+
+
+def cmd_items(args):
+    host = resolve_host(args.host)
+    items = find_items(host, args.search)
+    lines = []
+    for i in items:
+        value = fmt_value(i["lastvalue"], i["units"]) if i["lastclock"] != "0" else "(no data)"
+        flag = "  [unsupported: " + i["error"] + "]" if i["state"] == "1" else ""
+        lines.append(f"{i['name']}  =  {value}   <{i['key_']}>{flag}")
+    out(args, items, "\n".join(lines) or "(no matching items)")
+
+
+def cmd_history(args):
+    host = resolve_host(args.host)
+    items = find_items(host, args.item)
+    exact = [i for i in items if args.item in (i["key_"], i["name"], i["itemid"])]
+    items = exact or items
+    if not items:
+        die(f"no item matching {args.item!r} on {host['host']}")
+    if len(items) > 1:
+        die("ambiguous item, pick one key:\n" + "\n".join(f"  {i['key_']}  ({i['name']})" for i in items[:30]))
+    item = items[0]
+    rows = api("history.get", {
+        "itemids": [item["itemid"]], "history": int(item["value_type"]),
+        "time_from": int(time.time()) - int(args.hours * 3600),
+        "sortfield": "clock", "sortorder": "DESC", "limit": args.limit,
+        "output": ["clock", "value"],
+    })
+    if args.json:
+        print(json.dumps({"item": item, "history": rows}, indent=2, ensure_ascii=False))
+        return
+    print(f"{host['host']}: {item['name']} <{item['key_']}>")
+    numeric = item["value_type"] in ("0", "3")
+    if numeric and rows:
+        vals = [float(r["value"]) for r in rows]
+        u = item["units"]
+        print(f"{len(vals)} samples over last {args.hours:g}h: min {fmt_value(min(vals), u)}, avg {fmt_value(sum(vals) / len(vals), u)}, max {fmt_value(max(vals), u)}")
+    for r in rows[: args.rows]:
+        print(f"{fmt_time(r['clock'])}  {fmt_value(r['value'], item['units']) if numeric else r['value']}")
+    if not rows:
+        print("(no data in that window)")
+
+
+def cmd_ack(args):
+    action, params = 0, {"eventids": args.eventids}
+    if not args.no_ack and not args.unack:
+        action |= 2
+    if args.unack:
+        action |= 16
+    if args.message:
+        action |= 4
+        params["message"] = args.message
+    if args.close:
+        action |= 1
+    if args.severity is not None:
+        action |= 8
+        params["severity"] = args.severity
+    if args.suppress:
+        action |= 32
+    if args.unsuppress:
+        action |= 64
+    params["action"] = action
+    res = api("event.acknowledge", params)
+    print(f"updated event(s) {', '.join(str(i) for i in res.get('eventids', []))} (action {action})")
+
+
+def cmd_api(args):
+    params = json.loads(args.params) if args.params else {}
+    print(json.dumps(api(args.method, params, auth=args.method != "apiinfo.version"), indent=2, ensure_ascii=False))
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="print raw JSON")
+    ap = argparse.ArgumentParser(prog="zbx", description=__doc__.splitlines()[0],
+                                 epilog="HOST is a hostid, host name, or a unique part of one.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help):
+        p = sub.add_parser(name, help=help, parents=[common])
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("login", cmd_login, "store an API token (arg, stdin, or prompt)")
+    p.add_argument("token", nargs="?")
+
+    add("info", cmd_info, "server version and who the token belongs to")
+    add("hosts", cmd_hosts, "hosts with availability and problem counts")
+
+    p = add("problems", cmd_problems, "current problems, worst first")
+    p.add_argument("host", nargs="?")
+    p.add_argument("--min-severity", type=int, choices=range(0, 6), metavar="0-5", help="2=warning 3=average 4=high 5=disaster")
+    p.add_argument("-a", "--all", action="store_true", help="include suppressed")
+
+    p = add("events", cmd_events, "recent problem events incl. resolved ones")
+    p.add_argument("host", nargs="?")
+    p.add_argument("--hours", type=float, default=24)
+    p.add_argument("--limit", type=int, default=50)
+
+    p = add("show", cmd_show, "one problem event: trigger, tags, acknowledgements")
+    p.add_argument("eventid")
+
+    p = add("items", cmd_items, "latest values of a host's items")
+    p.add_argument("host")
+    p.add_argument("search", nargs="?", help="substring of item name or key")
+
+    p = add("history", cmd_history, "recent values of one item")
+    p.add_argument("host")
+    p.add_argument("item", help="item key, name, or unique substring")
+    p.add_argument("--hours", type=float, default=6)
+    p.add_argument("--limit", type=int, default=2000, help="max samples fetched")
+    p.add_argument("--rows", type=int, default=20, help="max samples printed")
+
+    p = add("ack", cmd_ack, "acknowledge / comment / close / suppress problem events")
+    p.add_argument("eventids", nargs="+")
+    p.add_argument("-m", "--message")
+    p.add_argument("--no-ack", action="store_true", help="only comment etc., don't acknowledge")
+    p.add_argument("--unack", action="store_true")
+    p.add_argument("--close", action="store_true", help="manually close (trigger must allow it)")
+    p.add_argument("--severity", type=int, choices=range(0, 6), metavar="0-5")
+    p.add_argument("--suppress", action="store_true")
+    p.add_argument("--unsuppress", action="store_true")
+
+    p = add("api", cmd_api, "raw call: zbx api trigger.get '{\"only_true\":1}'")
+    p.add_argument("method")
+    p.add_argument("params", nargs="?", help="JSON params")
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

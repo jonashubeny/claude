@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""vik - small CLI for the Vikunja todo server at todo.jonashubeny.dev.
+
+Token is read from $VIKUNJA_TOKEN or ~/.config/vikunja/token.
+Server URL from $VIKUNJA_URL or ~/.config/vikunja/url (default below).
+"""
+import argparse
+import datetime as dt
+import getpass
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONFIG_DIR = os.path.expanduser("~/.config/vikunja")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "token")
+URL_FILE = os.path.join(CONFIG_DIR, "url")
+DEFAULT_URL = "https://todo.jonashubeny.dev"
+ZERO_DATE = "0001-01-01T00:00:00Z"
+
+# Fields the server computes or manages through other endpoints; never sent back on update.
+READONLY = {
+    "created", "updated", "created_by", "identifier", "index", "comments",
+    "reactions", "attachments", "related_tasks", "subscription", "buckets",
+    "labels", "position", "bucket_id", "comment_count", "is_unread", "done_at",
+}
+
+
+def die(msg, code=1):
+    print(f"vik: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def base_url():
+    url = os.environ.get("VIKUNJA_URL") or read_file(URL_FILE) or DEFAULT_URL
+    return url.rstrip("/") + "/api/v1"
+
+
+def token():
+    return os.environ.get("VIKUNJA_TOKEN") or read_file(TOKEN_FILE)
+
+
+def request(method, path, body=None, params=None, auth=True):
+    """Returns (parsed_json, headers)."""
+    url = base_url() + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    headers = {"User-Agent": "vik-cli/1.0", "Accept": "application/json"}
+    if auth:
+        tok = token()
+        if not tok:
+            die("no API token. Run `vik login` (or set VIKUNJA_TOKEN).", 2)
+        headers["Authorization"] = f"Bearer {tok}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            return (json.loads(raw) if raw else None), resp.headers
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode(errors="replace")
+        try:
+            msg = json.loads(raw).get("message", raw)
+        except (ValueError, AttributeError):
+            msg = raw[:300]
+        die(f"{method} {path} -> HTTP {e.code}: {msg}")
+    except urllib.error.URLError as e:
+        die(f"{method} {path} -> {e.reason}")
+
+
+def get_all(path, params=None):
+    """Follow pagination and return every item."""
+    params = dict(params or {})
+    params.setdefault("per_page", 50)
+    items, page = [], 1
+    while True:
+        params["page"] = page
+        data, headers = request("GET", path, params=params)
+        items.extend(data or [])
+        total = int(headers.get("x-pagination-total-pages") or 1)
+        if page >= total or not data:
+            return items
+        page += 1
+
+
+def parse_date(s):
+    """Accept YYYY-MM-DD, YYYY-MM-DD HH:MM, full ISO, or 'none'."""
+    if s.lower() in ("none", "null", "-", ""):
+        return ZERO_DATE
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
+        try:
+            d = dt.datetime.strptime(s, fmt)
+            if fmt == "%Y-%m-%d":
+                d = d.replace(hour=23, minute=59)
+            return d.astimezone().isoformat()
+        except ValueError:
+            pass
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().isoformat()
+    except ValueError:
+        die(f"cannot parse date: {s!r} (use YYYY-MM-DD)")
+
+
+def fmt_date(s):
+    if not s or s.startswith("0001-"):
+        return ""
+    try:
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone()
+        return d.strftime("%Y-%m-%d") if (d.hour, d.minute) == (23, 59) else d.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return s
+
+
+def resolve_project(ref):
+    """Project id from a numeric id or a (case-insensitive) title."""
+    if str(ref).isdigit():
+        return int(ref)
+    projects = get_all("/projects")
+    exact = [p for p in projects if p["title"].lower() == ref.lower()]
+    partial = [p for p in projects if ref.lower() in p["title"].lower()]
+    hits = exact or partial
+    if len(hits) == 1:
+        return hits[0]["id"]
+    if not hits:
+        die(f"no project matching {ref!r}. See `vik projects`.")
+    die(f"{ref!r} is ambiguous: " + ", ".join(f"{p['id']}:{p['title']}" for p in hits))
+
+
+def task_line(t, projects=None):
+    box = "x" if t.get("done") else " "
+    bits = [f"[{box}] #{t['id']}"]
+    if projects is not None:
+        bits.append(f"({projects.get(t.get('project_id'), t.get('project_id'))})")
+    bits.append(t.get("title", ""))
+    pct = round((t.get("percent_done") or 0) * 100)
+    if pct and not t.get("done"):
+        bits.append(f"{pct}%")
+    if t.get("priority"):
+        bits.append(f"p{t['priority']}")
+    due = fmt_date(t.get("due_date"))
+    if due:
+        bits.append(f"due {due}")
+    labels = [l["title"] for l in (t.get("labels") or [])]
+    if labels:
+        bits.append("{" + ",".join(labels) + "}")
+    return " ".join(bits)
+
+
+def out(args, data, text):
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(text)
+
+
+# ---- commands ---------------------------------------------------------------
+
+def cmd_login(args):
+    tok = args.token or (sys.stdin.read().strip() if not sys.stdin.isatty() else getpass.getpass("Vikunja API token: ").strip())
+    if not tok:
+        die("empty token")
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    projects, _ = request("GET", "/projects", params={"per_page": 1})
+    print(f"token saved to {TOKEN_FILE}; server accepted it.")
+
+
+def cmd_info(args):
+    data, _ = request("GET", "/info", auth=False)
+    out(args, data, f"Vikunja {data.get('version')} at {base_url()} (token {'set' if token() else 'NOT set'})")
+
+
+def cmd_projects(args):
+    projects = get_all("/projects", {"is_archived": "true" if args.archived else None})
+    by_parent = {}
+    for p in projects:
+        by_parent.setdefault(p.get("parent_project_id") or 0, []).append(p)
+    ids = {p["id"] for p in projects}
+    lines = []
+
+    def walk(pid, depth):
+        for p in sorted(by_parent.get(pid, []), key=lambda p: p.get("position") or 0):
+            flag = " (archived)" if p.get("is_archived") else ""
+            lines.append(f"{'  ' * depth}{p['id']}: {p['title']}{flag}")
+            walk(p["id"], depth + 1)
+
+    walk(0, 0)
+    for pid in by_parent:  # children whose parent isn't visible to us
+        if pid and pid not in ids:
+            walk(pid, 0)
+    out(args, projects, "\n".join(lines) or "(no projects)")
+
+
+def cmd_project_add(args):
+    body = {"title": args.title, "description": args.desc or ""}
+    if args.parent:
+        body["parent_project_id"] = resolve_project(args.parent)
+    p, _ = request("PUT", "/projects", body)
+    out(args, p, f"created project {p['id']}: {p['title']}")
+
+
+def cmd_ls(args):
+    filters = []
+    if not args.all:
+        filters.append("done = false")
+    if args.project:
+        filters.append(f"project = {resolve_project(args.project)}")
+    if args.filter:
+        filters.append(f"({args.filter})")
+    params = {
+        "filter": " && ".join(filters) or None,
+        "s": args.search,
+        "sort_by": "id",
+        "order_by": "asc",
+    }
+    tasks = get_all("/tasks", params)
+    names = {p["id"]: p["title"] for p in get_all("/projects")} if not args.json else None
+    out(args, tasks, "\n".join(task_line(t, names) for t in tasks) or "(no tasks)")
+
+
+def cmd_show(args):
+    t, _ = request("GET", f"/tasks/{args.id}")
+    if args.json:
+        comments = get_all(f"/tasks/{args.id}/comments")
+        print(json.dumps({"task": t, "comments": comments}, indent=2, ensure_ascii=False))
+        return
+    print(task_line(t))
+    print(f"project: {t.get('project_id')}   created: {fmt_date(t.get('created'))}   updated: {fmt_date(t.get('updated'))}")
+    if t.get("description"):
+        print("\n" + t["description"])
+    comments = get_all(f"/tasks/{args.id}/comments")
+    if comments:
+        print("\n-- comments --")
+        for c in comments:
+            who = (c.get("author") or {}).get("username", "?")
+            print(f"[{c['id']}] {fmt_date(c.get('created'))} {who}: {c.get('comment', '')}")
+
+
+def ensure_label(title):
+    for l in get_all("/labels", {"s": title}):
+        if l["title"].lower() == title.lower():
+            return l["id"]
+    l, _ = request("PUT", "/labels", {"title": title})
+    return l["id"]
+
+
+def add_labels(task_id, names):
+    for name in names:
+        name = name.strip()
+        if name:
+            request("PUT", f"/tasks/{task_id}/labels", {"label_id": ensure_label(name)})
+
+
+def cmd_add(args):
+    body = {"title": args.title}
+    if args.desc:
+        body["description"] = args.desc
+    if args.due:
+        body["due_date"] = parse_date(args.due)
+    if args.prio is not None:
+        body["priority"] = args.prio
+    if args.progress is not None:
+        body["percent_done"] = args.progress / 100
+    t, _ = request("PUT", f"/projects/{resolve_project(args.project)}/tasks", body)
+    if args.labels:
+        add_labels(t["id"], args.labels.split(","))
+    out(args, t, f"created #{t['id']}: {t['title']}")
+
+
+def update_task(task_id, changes):
+    """Vikunja overwrites unspecified fields on update, so read-merge-write."""
+    t, _ = request("GET", f"/tasks/{task_id}")
+    body = {k: v for k, v in t.items() if k not in READONLY}
+    body.update(changes)
+    updated, _ = request("POST", f"/tasks/{task_id}", body)
+    return updated
+
+
+def cmd_update(args):
+    changes = {}
+    if args.title is not None:
+        changes["title"] = args.title
+    if args.desc is not None:
+        changes["description"] = args.desc
+    if args.due is not None:
+        changes["due_date"] = parse_date(args.due)
+    if args.prio is not None:
+        changes["priority"] = args.prio
+    if args.progress is not None:
+        changes["percent_done"] = max(0, min(100, args.progress)) / 100
+    if args.project is not None:
+        changes["project_id"] = resolve_project(args.project)
+    if args.done:
+        changes["done"] = True
+    if args.undone:
+        changes["done"] = False
+    if not changes and not args.labels:
+        die("nothing to update")
+    t = update_task(args.id, changes) if changes else request("GET", f"/tasks/{args.id}")[0]
+    if args.labels:
+        add_labels(args.id, args.labels.split(","))
+    out(args, t, "updated " + task_line(t))
+
+
+def cmd_done(args):
+    for i in args.ids:
+        t = update_task(i, {"done": True})
+        print("done " + task_line(t))
+
+
+def cmd_undone(args):
+    for i in args.ids:
+        t = update_task(i, {"done": False})
+        print("reopened " + task_line(t))
+
+
+def cmd_comment(args):
+    c, _ = request("PUT", f"/tasks/{args.id}/comments", {"comment": args.text})
+    out(args, c, f"comment {c['id']} added to #{args.id}")
+
+
+def cmd_rm(args):
+    for i in args.ids:
+        request("DELETE", f"/tasks/{i}")
+        print(f"deleted #{i}")
+
+
+def cmd_api(args):
+    body = json.loads(args.body) if args.body else None
+    data, _ = request(args.method.upper(), "/" + args.path.lstrip("/"), body)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="print raw JSON")
+    ap = argparse.ArgumentParser(prog="vik", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help):
+        p = sub.add_parser(name, help=help, parents=[common])
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("login", cmd_login, "store an API token (arg, stdin, or prompt)")
+    p.add_argument("token", nargs="?")
+
+    add("info", cmd_info, "server version and token status")
+
+    p = add("projects", cmd_projects, "list projects")
+    p.add_argument("--archived", action="store_true", help="include archived")
+
+    p = add("project-add", cmd_project_add, "create a project")
+    p.add_argument("title")
+    p.add_argument("--desc")
+    p.add_argument("--parent", help="parent project id or title")
+
+    p = add("ls", cmd_ls, "list tasks (open ones by default)")
+    p.add_argument("project", nargs="?", help="project id or title")
+    p.add_argument("-a", "--all", action="store_true", help="include done tasks")
+    p.add_argument("-s", "--search")
+    p.add_argument("-f", "--filter", help="Vikunja filter, e.g. 'priority >= 3'")
+
+    p = add("show", cmd_show, "task details and comments")
+    p.add_argument("id", type=int)
+
+    p = add("add", cmd_add, "create a task")
+    p.add_argument("project", help="project id or title")
+    p.add_argument("title")
+    p.add_argument("--desc")
+    p.add_argument("--due", help="YYYY-MM-DD [HH:MM]")
+    p.add_argument("--prio", type=int, choices=range(0, 6), metavar="0-5")
+    p.add_argument("--progress", type=int, metavar="0-100")
+    p.add_argument("--labels", help="comma separated; created if missing")
+
+    p = add("update", cmd_update, "change fields of a task")
+    p.add_argument("id", type=int)
+    p.add_argument("--title")
+    p.add_argument("--desc")
+    p.add_argument("--due", help="YYYY-MM-DD [HH:MM], or 'none' to clear")
+    p.add_argument("--prio", type=int, choices=range(0, 6), metavar="0-5")
+    p.add_argument("--progress", type=int, metavar="0-100")
+    p.add_argument("--project", help="move to project id or title")
+    p.add_argument("--labels", help="comma separated labels to add")
+    p.add_argument("--done", action="store_true")
+    p.add_argument("--undone", action="store_true")
+
+    p = add("done", cmd_done, "mark tasks done")
+    p.add_argument("ids", type=int, nargs="+")
+
+    p = add("undone", cmd_undone, "reopen tasks")
+    p.add_argument("ids", type=int, nargs="+")
+
+    p = add("comment", cmd_comment, "add a comment (progress note) to a task")
+    p.add_argument("id", type=int)
+    p.add_argument("text")
+
+    p = add("rm", cmd_rm, "delete tasks")
+    p.add_argument("ids", type=int, nargs="+")
+
+    p = add("api", cmd_api, "raw API call: vik api GET /labels")
+    p.add_argument("method")
+    p.add_argument("path")
+    p.add_argument("body", nargs="?", help="JSON body")
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

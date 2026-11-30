@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""forge - small CLI for the ModulBit Forgejo instance at git.modulbit.eu.
+
+Token is read from $FORGEJO_TOKEN or ~/.config/forgejo/token.
+Server URL from $FORGEJO_URL or ~/.config/forgejo/url (default below).
+Public data can be read without a token.
+"""
+import argparse
+import datetime as dt
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONFIG_DIR = os.path.expanduser("~/.config/forgejo")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "token")
+URL_FILE = os.path.join(CONFIG_DIR, "url")
+DEFAULT_URL = "https://git.modulbit.eu"
+PAGE = 50
+
+
+def die(msg, code=1):
+    print(f"forge: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def site_url():
+    return (os.environ.get("FORGEJO_URL") or read_file(URL_FILE) or DEFAULT_URL).rstrip("/")
+
+
+def token():
+    return os.environ.get("FORGEJO_TOKEN") or read_file(TOKEN_FILE)
+
+
+def request(method, path, body=None, params=None, need_auth=False, missing_ok=False):
+    """Returns (parsed_json, headers); (None, None) on a 404 when missing_ok."""
+    url = site_url() + "/api/v1" + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    headers = {"User-Agent": "forge-cli/1.0", "Accept": "application/json"}
+    tok = token()
+    if tok:
+        headers["Authorization"] = f"token {tok}"
+    elif need_auth or method != "GET":
+        die("no API token. Run `forge login` (or set FORGEJO_TOKEN).", 2)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            return (json.loads(raw) if raw else None), resp.headers
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and missing_ok:
+            return None, None
+        raw = e.read().decode(errors="replace")
+        try:
+            msg = json.loads(raw).get("message", raw)
+        except (ValueError, AttributeError):
+            msg = raw[:300]
+        hint = "" if tok or e.code not in (401, 403, 404) else " (no token set; private data needs `forge login`)"
+        die(f"{method} {path} -> HTTP {e.code}: {msg}{hint}")
+    except urllib.error.URLError as e:
+        die(f"{method} {path} -> {e.reason}")
+
+
+def get_all(path, params=None, key=None, limit=None):
+    """Follow pagination. `key` unwraps {"data": [...]} style responses."""
+    params = dict(params or {})
+    params["limit"] = PAGE
+    items, page = [], 1
+    while True:
+        params["page"] = page
+        data, _ = request("GET", path, params=params)
+        if key and isinstance(data, dict):
+            data = data.get(key)
+        items.extend(data or [])
+        if not data or len(data) < PAGE or (limit and len(items) >= limit):
+            return items[:limit] if limit else items
+        page += 1
+
+
+def repo_from_cwd():
+    try:
+        remotes = subprocess.run(["git", "remote", "-v"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    host = urllib.parse.urlparse(site_url()).hostname
+    m = re.search(re.escape(host) + r"(?::\d+)?[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?\s", remotes)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def resolve_repo(ref):
+    """owner/name, a bare repo name (looked up), or '.'/None for the cwd's remote."""
+    if not ref or ref == ".":
+        repo = repo_from_cwd()
+        if not repo:
+            die("no repo given and the current directory has no remote on " + site_url())
+        return repo
+    if "/" in ref:
+        return ref.strip("/")
+    hits = get_all("/repos/search", {"q": ref}, key="data")
+    exact = [r for r in hits if r["name"].lower() == ref.lower()]
+    hits = exact or hits
+    if len(hits) == 1:
+        return hits[0]["full_name"]
+    if not hits:
+        die(f"no repo matching {ref!r}. See `forge repos`.")
+    die(f"{ref!r} is ambiguous: " + ", ".join(r["full_name"] for r in hits))
+
+
+def fmt_date(s):
+    if not s:
+        return ""
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return s
+
+
+def issue_line(i, with_repo=False):
+    kind = "PR" if i.get("pull_request") else "issue"
+    bits = []
+    if with_repo:
+        bits.append((i.get("repository") or {}).get("full_name", "?") + f"#{i['number']}")
+    else:
+        bits.append(f"#{i['number']}")
+    bits.append(f"[{kind} {i.get('state')}]")
+    bits.append(i.get("title", ""))
+    labels = [l["name"] for l in (i.get("labels") or [])]
+    if labels:
+        bits.append("{" + ",".join(labels) + "}")
+    who = [a["login"] for a in (i.get("assignees") or [])]
+    if who:
+        bits.append("@" + ",@".join(who))
+    if i.get("milestone"):
+        bits.append(f"milestone:{i['milestone']['title']}")
+    if i.get("due_date"):
+        bits.append(f"due {fmt_date(i['due_date'])[:10]}")
+    if i.get("comments"):
+        bits.append(f"({i['comments']} comments)")
+    return " ".join(bits)
+
+
+def out(args, data, text):
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(text)
+
+
+def all_labels(repo):
+    """Repo labels plus the owning org's labels; the repo's own win on a name clash."""
+    labels = get_all(f"/repos/{repo}/labels")
+    # 404 here just means the owner is a user, not an org
+    org_labels, _ = request("GET", f"/orgs/{repo.split('/')[0]}/labels", params={"limit": PAGE}, missing_ok=True)
+    seen = {l["name"].lower() for l in labels}
+    return labels + [l for l in org_labels or [] if l["name"].lower() not in seen]
+
+
+def label_ids(repo, names):
+    """Map label names to ids, looking at repo labels and the owning org's labels."""
+    names = [n.strip() for n in names if n.strip()]
+    if not names:
+        return []
+    by_name = {l["name"].lower(): l["id"] for l in all_labels(repo)}
+    missing = [n for n in names if n.lower() not in by_name]
+    if missing:
+        die(f"unknown label(s) in {repo}: {', '.join(missing)}. See `forge labels {repo}`.")
+    return [by_name[n.lower()] for n in names]
+
+
+def milestone_id(repo, title):
+    for m in get_all(f"/repos/{repo}/milestones", {"state": "all"}):
+        if m["title"].lower() == title.lower() or str(m["id"]) == title:
+            return m["id"]
+    die(f"no milestone {title!r} in {repo}")
+
+
+def body_arg(args):
+    """--body TEXT, or --body - to read stdin."""
+    if getattr(args, "body", None) == "-":
+        return sys.stdin.read()
+    return getattr(args, "body", None)
+
+
+# ---- commands ---------------------------------------------------------------
+
+def cmd_login(args):
+    tok = args.token or (sys.stdin.read().strip() if not sys.stdin.isatty() else getpass.getpass("Forgejo access token: ").strip())
+    if not tok:
+        die("empty token")
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    user, _ = request("GET", "/user", need_auth=True)
+    print(f"token saved to {TOKEN_FILE}; logged in as {user['login']}.")
+
+
+def cmd_info(args):
+    v, _ = request("GET", "/version")
+    who = "no token"
+    if token():
+        user, _ = request("GET", "/user")
+        who = f"logged in as {user['login']}"
+    out(args, v, f"Forgejo {v.get('version')} at {site_url()} ({who})")
+
+
+def cmd_repos(args):
+    repos = get_all("/repos/search", {"q": args.query, "sort": "updated", "order": "desc"}, key="data")
+    lines = [
+        f"{r['full_name']}{'  [private]' if r['private'] else ''}{'  [archived]' if r.get('archived') else ''}"
+        f"  issues:{r['open_issues_count']} prs:{r['open_pr_counter']}  {r.get('description') or ''}".rstrip()
+        for r in repos
+    ]
+    out(args, repos, "\n".join(lines) or "(no repos)")
+
+
+def list_issues(args, kind):
+    params = {"state": args.state, "type": kind, "q": args.search, "labels": args.labels}
+    if args.repo or not args.everywhere and repo_from_cwd():
+        repo = resolve_repo(args.repo)
+        if args.milestone:
+            params["milestones"] = args.milestone
+        if args.assignee:
+            params["assigned_by"] = args.assignee
+        items = get_all(f"/repos/{repo}/issues", params)
+        with_repo = False
+    else:  # across every repo we can see
+        if args.mine:
+            params["assigned"] = "true"
+        items = get_all("/repos/issues/search", params)
+        with_repo = True
+    out(args, items, "\n".join(issue_line(i, with_repo) for i in items) or f"(no {args.state} {kind})")
+
+
+def cmd_issues(args):
+    list_issues(args, "issues")
+
+
+def cmd_prs(args):
+    list_issues(args, "pulls")
+
+
+def cmd_show(args):
+    repo = resolve_repo(args.repo)
+    i, _ = request("GET", f"/repos/{repo}/issues/{args.number}")
+    comments = get_all(f"/repos/{repo}/issues/{args.number}/comments")
+    pr = None
+    if i.get("pull_request"):
+        pr, _ = request("GET", f"/repos/{repo}/pulls/{args.number}")
+    if args.json:
+        print(json.dumps({"issue": i, "pull_request": pr, "comments": comments}, indent=2, ensure_ascii=False))
+        return
+    print(f"{repo}{issue_line(i)}")
+    print(f"by {i['user']['login']}  created {fmt_date(i.get('created_at'))}  updated {fmt_date(i.get('updated_at'))}")
+    print(i.get("html_url", ""))
+    if pr:
+        state = "merged" if pr.get("merged") else ("mergeable" if pr.get("mergeable") else "not mergeable")
+        print(f"{pr['head']['label']} -> {pr['base']['label']}  ({state})")
+    if i.get("body"):
+        print("\n" + i["body"])
+    for c in comments:
+        print(f"\n-- [{c['id']}] {c['user']['login']} {fmt_date(c.get('created_at'))} --\n{c.get('body', '')}")
+
+
+def cmd_new(args):
+    repo = resolve_repo(args.repo)
+    body = {"title": args.title, "body": body_arg(args) or ""}
+    if args.labels:
+        body["labels"] = label_ids(repo, args.labels.split(","))
+    if args.assignees:
+        body["assignees"] = [a.strip() for a in args.assignees.split(",")]
+    if args.milestone:
+        body["milestone"] = milestone_id(repo, args.milestone)
+    if args.due:
+        body["due_date"] = dt.datetime.strptime(args.due, "%Y-%m-%d").replace(hour=23, minute=59).astimezone().isoformat()
+    i, _ = request("POST", f"/repos/{repo}/issues", body)
+    out(args, i, f"created {repo}#{i['number']}: {i['title']}\n{i['html_url']}")
+
+
+def cmd_edit(args):
+    repo = resolve_repo(args.repo)
+    path = f"/repos/{repo}/issues/{args.number}"
+    patch = {}
+    if args.title is not None:
+        patch["title"] = args.title
+    if args.body is not None:
+        patch["body"] = body_arg(args)
+    if args.assignees is not None:
+        patch["assignees"] = [a.strip() for a in args.assignees.split(",") if a.strip()]
+    if args.milestone is not None:
+        patch["milestone"] = 0 if args.milestone.lower() == "none" else milestone_id(repo, args.milestone)
+    if args.due is not None:
+        if args.due.lower() == "none":
+            patch["unset_due_date"] = True
+        else:
+            patch["due_date"] = dt.datetime.strptime(args.due, "%Y-%m-%d").replace(hour=23, minute=59).astimezone().isoformat()
+    if not patch and not args.add_labels and not args.rm_labels:
+        die("nothing to edit")
+    if patch:
+        request("PATCH", path, patch)
+    if args.add_labels:
+        request("POST", path + "/labels", {"labels": label_ids(repo, args.add_labels.split(","))})
+    if args.rm_labels:
+        for lid in label_ids(repo, args.rm_labels.split(",")):
+            request("DELETE", f"{path}/labels/{lid}")
+    i, _ = request("GET", path)
+    out(args, i, "updated " + repo + issue_line(i))
+
+
+def set_state(args, state):
+    repo = resolve_repo(args.repo)
+    for n in args.numbers:
+        if args.comment:
+            request("POST", f"/repos/{repo}/issues/{n}/comments", {"body": args.comment})
+        i, _ = request("PATCH", f"/repos/{repo}/issues/{n}", {"state": state})
+        print(repo + issue_line(i))
+
+
+def cmd_close(args):
+    set_state(args, "closed")
+
+
+def cmd_reopen(args):
+    set_state(args, "open")
+
+
+def cmd_comment(args):
+    repo = resolve_repo(args.repo)
+    text = sys.stdin.read() if args.text == "-" else args.text
+    c, _ = request("POST", f"/repos/{repo}/issues/{args.number}/comments", {"body": text})
+    out(args, c, f"comment {c['id']} added: {c['html_url']}")
+
+
+def cmd_labels(args):
+    repo = resolve_repo(args.repo)
+    labels = all_labels(repo)
+    out(args, labels, "\n".join(f"{l['name']}  {l.get('description') or ''}".rstrip() for l in labels) or "(no labels)")
+
+
+def cmd_milestones(args):
+    repo = resolve_repo(args.repo)
+    ms = get_all(f"/repos/{repo}/milestones", {"state": "all"})
+    lines = [
+        f"{m['title']} [{m['state']}] open:{m['open_issues']} closed:{m['closed_issues']}"
+        + (f" due {fmt_date(m['due_on'])[:10]}" if m.get("due_on") else "")
+        for m in ms
+    ]
+    out(args, ms, "\n".join(lines) or "(no milestones)")
+
+
+def cmd_pr_new(args):
+    repo = resolve_repo(args.repo)
+    body = {"head": args.head, "base": args.base, "title": args.title, "body": body_arg(args) or ""}
+    pr, _ = request("POST", f"/repos/{repo}/pulls", body)
+    out(args, pr, f"created PR {repo}#{pr['number']}: {pr['title']}\n{pr['html_url']}")
+
+
+def cmd_merge(args):
+    repo = resolve_repo(args.repo)
+    request("POST", f"/repos/{repo}/pulls/{args.number}/merge",
+            {"Do": args.method, "delete_branch_after_merge": args.delete_branch})
+    print(f"merged {repo}#{args.number} ({args.method})")
+
+
+def cmd_notifications(args):
+    items = get_all("/notifications", {"all": "true" if args.all else None})
+    lines = [
+        f"{n['repository']['full_name']}  [{n['subject']['type']} {n['subject'].get('state', '')}] {n['subject']['title']}  {n['subject'].get('html_url', '')}"
+        for n in items
+    ]
+    out(args, items, "\n".join(lines) or "(no notifications)")
+
+
+def cmd_api(args):
+    body = json.loads(args.body) if args.body else None
+    data, _ = request(args.method.upper(), "/" + args.path.lstrip("/"), body)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="print raw JSON")
+    ap = argparse.ArgumentParser(prog="forge", description=__doc__.splitlines()[0],
+                                 epilog="REPO is owner/name, a bare repo name, or '.' for the current directory's remote.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help):
+        p = sub.add_parser(name, help=help, parents=[common])
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("login", cmd_login, "store an access token (arg, stdin, or prompt)")
+    p.add_argument("token", nargs="?")
+
+    add("info", cmd_info, "server version and who the token belongs to")
+
+    p = add("repos", cmd_repos, "list repositories")
+    p.add_argument("query", nargs="?")
+
+    for name, fn, what in (("issues", cmd_issues, "issues"), ("prs", cmd_prs, "pull requests")):
+        p = add(name, fn, f"list {what} (of REPO, or everywhere when REPO is omitted)")
+        p.add_argument("repo", nargs="?")
+        p.add_argument("--state", default="open", choices=["open", "closed", "all"])
+        p.add_argument("-s", "--search")
+        p.add_argument("--labels", help="comma separated label names")
+        p.add_argument("--milestone", help="milestone title (needs REPO)")
+        p.add_argument("--assignee", help="username (needs REPO)")
+        p.add_argument("--mine", action="store_true", help="only assigned to me (without REPO)")
+        p.add_argument("-e", "--everywhere", action="store_true", help="ignore the current directory's repo")
+
+    p = add("show", cmd_show, "issue or PR with its comments")
+    p.add_argument("repo")
+    p.add_argument("number", type=int)
+
+    p = add("new", cmd_new, "create an issue")
+    p.add_argument("repo")
+    p.add_argument("title")
+    p.add_argument("--body", help="markdown text, or - for stdin")
+    p.add_argument("--labels", help="comma separated label names")
+    p.add_argument("--assignees", help="comma separated usernames")
+    p.add_argument("--milestone", help="milestone title")
+    p.add_argument("--due", help="YYYY-MM-DD")
+
+    p = add("edit", cmd_edit, "change an issue or PR")
+    p.add_argument("repo")
+    p.add_argument("number", type=int)
+    p.add_argument("--title")
+    p.add_argument("--body", help="markdown text, or - for stdin (replaces the body)")
+    p.add_argument("--assignees", help="comma separated usernames (replaces; '' clears)")
+    p.add_argument("--milestone", help="milestone title, or 'none'")
+    p.add_argument("--due", help="YYYY-MM-DD, or 'none'")
+    p.add_argument("--add-labels", help="comma separated label names")
+    p.add_argument("--rm-labels", help="comma separated label names")
+
+    for name, fn in (("close", cmd_close), ("reopen", cmd_reopen)):
+        p = add(name, fn, f"{name} issues or PRs")
+        p.add_argument("repo")
+        p.add_argument("numbers", type=int, nargs="+")
+        p.add_argument("-m", "--comment", help="comment to post first")
+
+    p = add("comment", cmd_comment, "comment on an issue or PR")
+    p.add_argument("repo")
+    p.add_argument("number", type=int)
+    p.add_argument("text", help="markdown text, or - for stdin")
+
+    p = add("labels", cmd_labels, "labels usable in a repo")
+    p.add_argument("repo", nargs="?")
+
+    p = add("milestones", cmd_milestones, "milestones of a repo")
+    p.add_argument("repo", nargs="?")
+
+    p = add("pr-new", cmd_pr_new, "open a pull request")
+    p.add_argument("repo")
+    p.add_argument("title")
+    p.add_argument("--head", required=True, help="source branch (or user:branch)")
+    p.add_argument("--base", default="main")
+    p.add_argument("--body", help="markdown text, or - for stdin")
+
+    p = add("merge", cmd_merge, "merge a pull request")
+    p.add_argument("repo")
+    p.add_argument("number", type=int)
+    p.add_argument("--method", default="merge", choices=["merge", "rebase", "rebase-merge", "squash", "fast-forward-only"])
+    p.add_argument("--delete-branch", action="store_true")
+
+    p = add("notifications", cmd_notifications, "my unread notifications")
+    p.add_argument("-a", "--all", action="store_true", help="include read ones")
+
+    p = add("api", cmd_api, "raw API call: forge api GET /user/orgs")
+    p.add_argument("method")
+    p.add_argument("path")
+    p.add_argument("body", nargs="?", help="JSON body")
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

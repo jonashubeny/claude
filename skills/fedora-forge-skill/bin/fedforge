@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""fedforge - read-only CLI for Fedora Forge (forge.fedoraproject.org).
+
+Reuses the `forge` CLI, pointed at Fedora Forge, and refuses anything that writes.
+Token is read from $FEDFORGE_TOKEN or ~/dulezite/tokeny/fedora-contrib/claude.txt.
+"""
+import argparse
+import base64
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import urllib.parse
+
+TOKEN_FILE = os.path.expanduser("~/dulezite/tokeny/fedora-contrib/claude.txt")
+FORGE_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "forge")
+SITE = "https://forge.fedoraproject.org"
+READ_CMDS = {"info", "repos", "issues", "prs", "show", "labels", "milestones", "notifications", "api"}
+CAPPED_CMDS = {"repos", "issues", "prs"}  # these can walk the whole instance
+DEFAULT_LIMIT = 100
+CONTRIB_FILES = ("CODEOWNERS", ".forgejo/CODEOWNERS", "CONTRIBUTING.md", "CONTRIBUTING.rst", "README.md")
+
+
+def load_forge():
+    os.environ["FORGEJO_URL"] = SITE
+    os.environ["FORGEJO_TOKEN"] = os.environ.get("FEDFORGE_TOKEN") or read_token()
+    loader = importlib.machinery.SourceFileLoader("forge_cli", FORGE_BIN)
+    spec = importlib.util.spec_from_loader("forge_cli", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def read_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+forge = load_forge()
+
+
+def capped_get_all(limit):
+    """forge.get_all with a limit, warning on stderr when the list was cut."""
+    plain = forge.get_all
+
+    def get_all(path, params=None, key=None, limit_=None):
+        items = plain(path, params, key=key, limit=limit)
+        if len(items) >= limit:
+            print(f"fedforge: stopped at {limit} results; use --limit N for more", file=sys.stderr)
+        return items
+    return get_all
+
+
+def get(path, params=None):
+    return forge.request("GET", path, params=params, missing_ok=True)[0]
+
+
+def can(flag):
+    return "yes" if flag else "no"
+
+
+def cmd_perms(args):
+    repo = forge.resolve_repo(args.repo)
+    me = forge.request("GET", "/user")[0]["login"]
+    r = get(f"/repos/{repo}")
+    if r is None:
+        forge.die(f"{repo} not found (or not visible to {me})")
+    p = r.get("permissions") or {}
+    print(f"{repo}  as {me}: admin={can(p.get('admin'))} push={can(p.get('push'))} pull={can(p.get('pull'))}")
+    print(f"{r['html_url']}  default branch: {r.get('default_branch')}")
+    flags = [name for name, on in (("archived", r.get("archived")), ("mirror", r.get("mirror")),
+                                   ("private", r.get("private"))) if on]
+    if flags:
+        print("flags: " + ",".join(flags))
+    print(f"issues enabled: {can(r.get('has_issues'))}  PRs enabled: {can(r.get('has_pull_requests'))}")
+    if r.get("external_tracker"):
+        print(f"external tracker: {r['external_tracker'].get('external_tracker_url')}")
+
+    owner, name = repo.split("/", 1)
+    teams = [t for t in forge.get_all("/user/teams") if (t.get("organization") or {}).get("name") == owner]
+    if teams:
+        print("my teams in org: " + ", ".join(f"{t['name']} ({t['permission']})" for t in teams))
+    else:
+        print(f"my teams in org: none in {owner}")
+
+    branch = get(f"/repos/{repo}/branches/{urllib.parse.quote(r.get('default_branch') or 'main', safe='')}")
+    if branch:
+        print(f"branch {branch['name']}: protected={can(branch.get('protected'))}"
+              f" user_can_push={can(branch.get('user_can_push'))} user_can_merge={can(branch.get('user_can_merge'))}"
+              f" status_checks={can(branch.get('enable_status_check'))}")
+    fork = get(f"/repos/{me}/{name}")
+    print(f"my fork: {fork['full_name'] if fork and fork.get('fork') else 'none'}")
+    found = [f for f in CONTRIB_FILES if get(f"/repos/{repo}/contents/{f}")]
+    print("contrib files: " + (", ".join(found) or "none"))
+
+    if args.number is not None:
+        i = get(f"/repos/{repo}/issues/{args.number}")
+        if i is None:
+            forge.die(f"{repo}#{args.number} not found")
+        print("\n" + forge.issue_line(i))
+        print(f"author: {i['user']['login']}  locked: {can(i.get('is_locked'))}  updated: {forge.fmt_date(i.get('updated_at'))}")
+        who = [a["login"] for a in i.get("assignees") or []]
+        print("assigned: " + (", ".join(who) or "nobody"))
+        blockers = get(f"/repos/{repo}/issues/{args.number}/dependencies") or []
+        print("blocked by: " + (", ".join(f"#{b['number']} [{b['state']}] {b['title']}" for b in blockers) or "nothing"))
+        timeline = forge.get_all(f"/repos/{repo}/issues/{args.number}/timeline")
+        refs = {}
+        for ev in timeline:
+            ref = ev.get("ref_issue")
+            if ref:
+                refs[ref.get("html_url")] = ref
+        linked = [f"{u} [{x.get('state')}] {x.get('title')}" for u, x in refs.items()]
+        print("referenced from:" + ("".join("\n  " + l for l in linked) or " nothing"))
+
+
+def cmd_ls(args):
+    repo = forge.resolve_repo(args.repo)
+    path = urllib.parse.quote(args.path.strip("/"))
+    data = forge.request("GET", f"/repos/{repo}/contents/{path}", params={"ref": args.ref})[0]
+    if isinstance(data, dict):
+        forge.die(f"{args.path} is a file; use `fedforge cat`")
+    for e in data:
+        print(f"{e['path']}{'/' if e['type'] == 'dir' else ''}")
+
+
+def cmd_cat(args):
+    repo = forge.resolve_repo(args.repo)
+    path = urllib.parse.quote(args.path.strip("/"))
+    data = forge.request("GET", f"/repos/{repo}/contents/{path}", params={"ref": args.ref})[0]
+    if isinstance(data, list):
+        forge.die(f"{args.path} is a directory; use `fedforge ls`")
+    sys.stdout.write(base64.b64decode(data.get("content") or "").decode(errors="replace"))
+
+
+def own_commands(argv):
+    ap = argparse.ArgumentParser(prog="fedforge", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("perms", help="what I may do in a repo, and an issue's state")
+    p.add_argument("repo")
+    p.add_argument("number", type=int, nargs="?")
+    p.set_defaults(fn=cmd_perms)
+    for name, fn in (("ls", cmd_ls), ("cat", cmd_cat)):
+        p = sub.add_parser(name, help="list a directory" if name == "ls" else "print a file")
+        p.add_argument("repo")
+        p.add_argument("path", nargs="?" if name == "ls" else None, default="")
+        p.add_argument("--ref", help="branch, tag or commit")
+        p.set_defaults(fn=fn)
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+def main():
+    argv = sys.argv[1:]
+    cmd = argv[0] if argv else None
+    if cmd in ("perms", "ls", "cat"):
+        return own_commands(argv)
+    if cmd in (None, "-h", "--help"):
+        print(f"usage: fedforge {{{','.join(sorted(READ_CMDS))},perms,ls,cat}} ... [--limit N] [--json]")
+        print(__doc__.splitlines()[0])
+        return
+    if cmd not in READ_CMDS:
+        forge.die(f"{cmd!r} is not available: fedforge is read-only")
+    if cmd == "api" and (len(argv) < 2 or argv[1].upper() != "GET"):
+        forge.die("only `api GET` is available: fedforge is read-only")
+    if cmd in CAPPED_CMDS:
+        limit = DEFAULT_LIMIT
+        if "--limit" in argv:
+            at = argv.index("--limit")
+            limit = int(argv[at + 1])
+            del argv[at:at + 2]
+        forge.get_all = capped_get_all(limit)
+    sys.argv = ["forge"] + argv
+    forge.main()
+
+
+if __name__ == "__main__":
+    main()
